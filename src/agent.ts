@@ -1,9 +1,11 @@
 import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import OpenAI from "openai";
 import { toResponseInputItems } from "openai/lib/responses/ResponseInputItems";
 import type { ResponseCreateParamsNonStreaming, ResponseInput } from "openai/resources/responses/responses";
 import { executeTool, tools } from "./tools";
+import { type Turn, type TurnStore } from "./history";
 
 export async function instructionsFor(root: string): Promise<string> {
   const instructions = [
@@ -24,24 +26,61 @@ export async function instructionsFor(root: string): Promise<string> {
 
 export class Session {
   private history: ResponseInput = [];
+  private parentId: string | null = null;
 
   constructor(
     private client: OpenAI,
     private model: string,
     private root: string,
     private instructions: string,
+    private store?: TurnStore,
   ) {}
 
-  reset() { this.history = []; }
+  get currentTurnId() { return this.parentId; }
+
+  reset() {
+    this.history = [];
+    this.parentId = null;
+  }
+
+  async resume(id: string) {
+    if (!this.store) throw new Error("Conversation storage is unavailable.");
+    this.history = await this.store.restore(id);
+    this.parentId = id;
+  }
 
   async run(
     prompt: string,
     signal: AbortSignal,
     onTool: (activity: string) => void,
     onText?: (delta: string) => void,
+    onTurnStart?: (id: string) => void,
   ): Promise<string> {
-    // Commit each completed tool exchange so a later API failure doesn't lose track of local edits.
-    let input: ResponseInput = [...this.history, { role: "user", content: prompt }];
+    const ancestors = this.history;
+    const turn: Turn = {
+      version: 1, id: randomUUID(), parentId: this.parentId, createdAt: new Date().toISOString(),
+      model: this.model, status: "running", items: [{ role: "user", content: prompt }],
+    };
+    await this.store?.save(turn);
+    onTurnStart?.(turn.id);
+    try {
+      const answer = await this.respond([...ancestors, ...turn.items], turn, signal, onTool, onText);
+      turn.status = "completed";
+      return answer;
+    } catch (error) {
+      turn.status = signal.aborted ? "interrupted" : "failed";
+      throw error;
+    } finally {
+      await this.store?.save(turn);
+      this.history = ancestors.concat(turn.items);
+      this.parentId = turn.id;
+    }
+  }
+
+  private async respond(
+    input: ResponseInput, turn: Turn, signal: AbortSignal,
+    onTool: (activity: string) => void, onText?: (delta: string) => void,
+  ): Promise<string> {
     const maxSteps = 32;
     for (let step = 1; step <= maxSteps; step++) {
       signal.throwIfAborted();
@@ -63,7 +102,7 @@ export class Session {
         const reason = response.incomplete_details?.reason ?? response.error?.message ?? response.status;
         throw new Error(`OpenAI did not complete the response (${reason}).`);
       }
-      const next = [...input, ...toResponseInputItems(response.output)];
+      const exchange = toResponseInputItems(response.output);
       const calls = [];
       const text: string[] = [];
       for (const item of response.output) {
@@ -85,16 +124,27 @@ export class Session {
       if (!calls.length) {
         const answer = text.join("\n");
         if (!answer.trim()) throw new Error("OpenAI returned an empty answer.");
-        this.history = next;
+        turn.items.push(...exchange);
         return answer;
       }
       if (step === maxSteps) break;
-      for (const call of calls) {
-        const output = await executeTool(call.name, call.arguments, this.root, signal, onTool);
-        next.push({ type: "function_call_output", call_id: call.call_id, output });
+      let finished = 0;
+      try {
+        for (const call of calls) {
+          const output = await executeTool(call.name, call.arguments, this.root, signal, onTool);
+          exchange.push({ type: "function_call_output", call_id: call.call_id, output });
+          finished++;
+        }
+      } finally {
+        // Keep completed tool results and pair every outstanding call for replay after interruption.
+        for (const call of calls.slice(finished)) {
+          const output = call === calls[finished] ? "Tool stopped before returning a result." : "Tool was not run.";
+          exchange.push({ type: "function_call_output", call_id: call.call_id, output });
+        }
+        turn.items.push(...exchange);
       }
-      input = next;
-      this.history = input;
+      input.push(...exchange);
+      await this.store?.save(turn);
     }
     throw new Error("Reached the 32-step limit.");
   }

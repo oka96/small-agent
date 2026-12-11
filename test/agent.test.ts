@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import OpenAI from "openai";
@@ -8,6 +8,7 @@ import type {
 } from "openai/resources/responses/responses";
 import { instructionsFor, Session } from "../src/agent";
 import { executeTool } from "../src/tools";
+import { TurnStore, type Turn } from "../src/history";
 
 let root: string;
 beforeEach(async () => { root = await mkdtemp(join(tmpdir(), "small-agent-")); });
@@ -77,10 +78,65 @@ test("a failed API call after a local change preserves the completed tool exchan
     requests.push(JSON.parse(String(init?.body)));
     return replies.shift()!;
   } });
-  const session = new Session(client, "test", root, await instructionsFor(root));
-  await expect(session.run("Write hello", signal, quiet)).rejects.toThrow("503");
-  expect(await session.run("Continue", signal, quiet)).toBe("recovered");
+  const store = await TurnStore.forProject(root, join(root, "state"));
+  const session = new Session(client, "test", root, await instructionsFor(root), store);
+  let failedId = "";
+  await expect(session.run("Write hello", signal, quiet, undefined, id => { failedId = id; })).rejects.toThrow("503");
+  const restored = new Session(client, "test", root, await instructionsFor(root), store);
+  await restored.resume(failedId);
+  await unlink(join(root, "hello"));
+  expect(await restored.run("Continue", signal, quiet)).toBe("recovered");
+  await expect(readFile(join(root, "hello"))).rejects.toThrow("ENOENT");
   expect(requests[2].input).toContainEqual({ type: "function_call_output", call_id: "a", output: "Wrote hello" });
+});
+
+test("interrupted tool batches survive restart, and reset begins a new root", async () => {
+  const state = join(root, "state");
+  const store = await TurnStore.forProject(root, state);
+  const controller = new AbortController();
+  const replies = [
+    response(call("write", "a", { path: "first", content: "done" }), call("bash", "b", { command: "sleep 30" }),
+      call("write", "c", { path: "last", content: "skipped" })),
+    response(message("fresh")),
+  ];
+  const client = new OpenAI({ apiKey: "test", fetch: async () => replies.shift()! });
+  const session = new Session(client, "test", root, "", store);
+  let firstId = "";
+  await expect(session.run("Start", controller.signal, activity => {
+    if (activity.startsWith("bash ")) controller.abort();
+  }, undefined, id => { firstId = id; })).rejects.toThrow();
+  const items = await store.restore(firstId);
+  expect(items.slice(-3)).toEqual([
+    { type: "function_call_output", call_id: "a", output: "Wrote first" },
+    { type: "function_call_output", call_id: "b", output: "Tool stopped before returning a result." },
+    { type: "function_call_output", call_id: "c", output: "Tool was not run." },
+  ]);
+  await expect(readFile(join(root, "last"))).rejects.toThrow("ENOENT");
+  session.reset();
+  let newId = "";
+  await session.run("New root", signal, quiet, undefined, id => { newId = id; });
+  expect(await store.restore(newId)).toEqual([{ role: "user", content: "New root" }, message("fresh")]);
+  expect(await store.restore(firstId)).toEqual(items);
+});
+
+test("restore rejects invalid IDs, other projects, unfinished turns, and broken parent chains", async () => {
+  const state = join(root, "state");
+  const store = await TurnStore.forProject(root, state);
+  const id = crypto.randomUUID();
+  const turn: Turn = {
+    version: 1, id, parentId: null, model: "fixture", createdAt: new Date().toISOString(),
+    status: "running", items: [{ role: "user", content: "Hello" }],
+  };
+  await store.save(turn);
+  await expect(store.restore(id)).rejects.toThrow("not been finalized");
+  await expect(store.restore("../other")).rejects.toThrow("UUID");
+  await mkdir(join(root, "other"));
+  const other = await TurnStore.forProject(join(root, "other"), state);
+  await expect(other.restore(id)).rejects.toThrow("No saved turn");
+  await store.save({ ...turn, status: "completed", parentId: crypto.randomUUID() });
+  await expect(store.restore(id)).rejects.toThrow("No saved turn");
+  await store.save({ ...turn, status: "completed", parentId: id });
+  await expect(store.restore(id)).rejects.toThrow("Cycle");
 });
 
 test("tool errors preserve files and the model receives bounded command output with exit status", async () => {
