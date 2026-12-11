@@ -24,7 +24,7 @@ small-agent "Read the project and explain how to run its tests."
 echo 'Summarize the uncommitted changes in this project.' | small-agent
 ```
 
-Interactive replies stream to the terminal. Use `/reset` to clear the conversation or `/exit` to quit. A prompt supplied as an argument or on stdin runs once and prints the answer to stdout. Tool activity appears on stderr.
+Interactive replies stream to the terminal. Type `/` to see available commands, keep typing to narrow the list, and press Tab to complete a single match. Use `/reset` to clear the conversation or `/exit` to quit. A prompt supplied as an argument or on stdin runs once and prints the answer to stdout. Tool activity appears on stderr.
 
 The default model is `gpt-5.4-mini`. Use `--model MODEL` for one invocation or set `OPENAI_MODEL` for your shell. Choose an OpenAI Responses model with function calling.
 

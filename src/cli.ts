@@ -1,4 +1,4 @@
-import { createInterface } from "node:readline";
+import { createInterface, type Key } from "node:readline";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 import OpenAI from "openai";
 import { instructionsFor, Session } from "./agent";
@@ -15,7 +15,24 @@ or read a single prompt from piped stdin.
   --model MODEL   OpenAI model (default: OPENAI_MODEL or gpt-5.4-mini)
   -h, --help      Show this help
 
-Set OPENAI_API_KEY to make requests. Use /help, /reset, or /exit in chat.`;
+Set OPENAI_API_KEY to make requests. Type / in chat to see available commands.`;
+
+function chatCommands(session: Session) {
+  const commands = new Map<string, { description: string; run(): void | "exit" }>([
+    ["/help", {
+      description: "List available commands.",
+      run() {
+        for (const [name, command] of commands) console.error(`${name}  ${command.description}`);
+      },
+    }],
+    ["/reset", {
+      description: "Clear conversation history.",
+      run() { session.reset(); console.error("Conversation cleared."); },
+    }],
+    ["/exit", { description: "Quit the session.", run: () => "exit" }],
+  ]);
+  return commands;
+}
 
 async function main() {
   const { values, positionals } = parseArgs({
@@ -43,29 +60,54 @@ async function main() {
       console.log(await session.run(prompt, abort.signal, log));
       return;
     }
-    const terminal = createInterface({ input: process.stdin, output: process.stderr, prompt: "> " });
+    const commands = chatCommands(session);
+    const names = [...commands.keys()];
+    const matches = (line: string) => line.startsWith("/") ? names.filter(name => name.startsWith(line)) : [];
+    const liveSuggestions = process.stderr.isTTY && process.env.TERM !== "dumb";
+    const terminal = createInterface({
+      input: process.stdin, output: process.stderr, prompt: "> ",
+      completer: (line: string) => [matches(line), line],
+    });
+    let answering = false;
+    function refreshSuggestions(_: string, key: Key) {
+      if (answering || key.name === "return" || key.name === "enter" || abort.signal.aborted) return;
+      const choices = matches(terminal.line);
+      const prompt = choices.length ? `${choices.join("  ")}\n> ` : "> ";
+      if (prompt !== terminal.getPrompt()) {
+        terminal.setPrompt(prompt);
+        terminal.prompt(true);
+      }
+    }
+    if (liveSuggestions) process.stdin.on("keypress", refreshSuggestions);
     terminal.on("SIGINT", interrupt);
     abort.signal.addEventListener("abort", () => terminal.close(), { once: true });
-    console.error(`small-agent · ${model} · ${root}\n/help for commands\n`);
+    console.error(`small-agent · ${model} · ${root}\n${names.join("  ")}`);
+    if (liveSuggestions) console.error("Type / to filter commands, Tab to complete.");
     terminal.prompt();
     try {
       for await (const line of terminal) {
         const task = line.trim();
-        if (task === "/exit" || abort.signal.aborted) break;
-        if (task === "/help") console.error("/reset clears conversation history. /exit quits.");
-        else if (task === "/reset") { session.reset(); console.error("Conversation cleared."); }
-        else if (task) {
+        if (abort.signal.aborted) break;
+        terminal.setPrompt("> ");
+        const command = commands.get(task === "/" ? "/help" : task);
+        if (command) {
+          if (command.run() === "exit") break;
+        } else if (task) {
+          answering = true;
           try {
             await session.run(task, abort.signal, log, delta => process.stdout.write(stripVTControlCharacters(delta)));
             process.stdout.write("\n");
           } catch (error) {
             if (abort.signal.aborted) break;
             console.error("\n" + errorMessage(error));
-          }
+          } finally { answering = false; }
         }
         terminal.prompt();
       }
-    } finally { terminal.close(); }
+    } finally {
+      process.stdin.off("keypress", refreshSuggestions);
+      terminal.close();
+    }
   } finally { process.removeListener("SIGINT", interrupt); }
 }
 

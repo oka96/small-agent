@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 test("CLI accepts argument and piped prompts, applies a tool call, and separates output streams", async () => {
   const project = await mkdtemp(join(tmpdir(), "small-agent-cli-"));
@@ -42,5 +43,44 @@ test("CLI accepts argument and piped prompts, applies a tool call, and separates
     }
   } finally {
     await rm(project, { recursive: true, force: true });
+  }
+});
+
+test("interactive slash suggestions filter while typing and Tab completes before Enter runs the command", async () => {
+  let output = "";
+  const decoder = new TextDecoder();
+  const terminal = new Bun.Terminal({
+    cols: 100, rows: 24,
+    data(_, chunk) { output += decoder.decode(chunk, { stream: true }); },
+  });
+  const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts")], {
+    terminal, env: { ...process.env, OPENAI_API_KEY: "offline-fixture", TERM: "xterm-256color" },
+  });
+  async function expectOutput(text: string) {
+    const visible = () => stripVTControlCharacters(output).replaceAll("\r", "");
+    const deadline = Date.now() + 2000;
+    while (!visible().includes(text) && Date.now() < deadline) await Bun.sleep(10);
+    expect(visible()).toContain(text);
+    output = "";
+  }
+  try {
+    await expectOutput("> ");
+    terminal.write("/");
+    await expectOutput("/help  /reset  /exit\n> /");
+    terminal.write("r");
+    await expectOutput("/reset\n> /r");
+    terminal.write("\t");
+    await expectOutput("eset");
+    terminal.write("\r");
+    await expectOutput("Conversation cleared.");
+    terminal.write("/\r");
+    await expectOutput("/exit  Quit the session.");
+    terminal.write("/e\t");
+    await expectOutput("xit");
+    terminal.write("\r");
+    expect(await child.exited).toBe(0);
+  } finally {
+    child.kill();
+    terminal.close();
   }
 });
